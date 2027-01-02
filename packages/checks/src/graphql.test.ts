@@ -3,7 +3,13 @@ import test from 'node:test';
 
 import type { graphql } from '@octokit/graphql';
 
-import { describeFailure, type Page, readConnection, requireAnswerData } from './graphql.js';
+import {
+  checkGraphqlAnswer,
+  createGraphqlClient,
+  describeFailure,
+  type Page,
+  readConnection,
+} from './graphql.js';
 
 // A stub of the GraphQL client that answers each request with the next older
 // page of `pages`, and records the cursor that each request sent.
@@ -96,7 +102,7 @@ test('describeFailure names the request and the answer that GitHub gave', () => 
       },
       error,
     ),
-    'GraphQL request failed: HTTP 502: Bad Gateway; status 502, request id ABCD:1234, ' +
+    'HTTP 502: Bad Gateway; status 502, request id ABCD:1234, ' +
       'query "query ListPRs($owner: String!) {", variables {"owner":"jaegertracing"}, ' +
       'body {"message":"Bad Gateway"}',
   );
@@ -110,12 +116,219 @@ test('describeFailure keeps the body that an error carries without an answer', (
   );
 });
 
-test('requireAnswerData reports an answer with neither data nor errors as a failure', () => {
-  assert.throws(
-    () => requireAnswerData({ status: 200, headers: {}, data: { message: 'rate limited' } }),
-    (error: Error & { status?: number }) =>
-      error.message === 'the answer has neither data nor errors' && error.status === 200,
+test('checkGraphqlAnswer throws for an answer with neither data nor errors, and logs nothing itself', () => {
+  for (const data of [{ message: 'rate limited' }, { data: null }]) {
+    const loggedLines: string[] = [];
+    assert.throws(
+      () =>
+        checkGraphqlAnswer(
+          { query: 'query { viewer { login } }' },
+          { status: 200, headers: {}, data },
+          (line) => loggedLines.push(line),
+        ),
+      (error: Error & { status?: number }) =>
+        error.message === 'the answer has neither data nor errors' && error.status === 200,
+    );
+    assert.deepEqual(loggedLines, []);
+  }
+});
+
+test('checkGraphqlAnswer logs an answer with errors and returns it, with or without data', () => {
+  for (const data of [
+    { data: null, errors: [{ message: 'Could not resolve to a Repository' }] },
+    { data: { repository: null }, errors: [{ message: 'Field is missing' }] },
+  ]) {
+    const loggedLines: string[] = [];
+    const answer = { status: 200, headers: {}, data };
+    assert.equal(
+      checkGraphqlAnswer({ query: 'query { repository { id } }' }, answer, (line) =>
+        loggedLines.push(line),
+      ),
+      answer,
+    );
+    assert.equal(loggedLines.length, 1);
+    assert.match(loggedLines[0]!, /^GraphQL answer has errors: /);
+    assert.match(
+      loggedLines[0]!,
+      /status 200, request id -, query "query \{ repository \{ id \} \}"/,
+    );
+    assert.match(loggedLines[0]!, /body \{"data":/);
+  }
+});
+
+test('checkGraphqlAnswer names every error of an answer, in order', () => {
+  const loggedLines: string[] = [];
+  const answer = {
+    status: 200,
+    headers: {},
+    data: {
+      data: null,
+      errors: [
+        { type: 'NOT_FOUND', message: 'Could not resolve to an issue' },
+        { type: 'FORBIDDEN', message: 'Resource not accessible' },
+        { type: 'RATE_LIMITED', message: 'API rate limit exceeded' },
+      ],
+    },
+  };
+  checkGraphqlAnswer({ query: 'query { repository { id } }' }, answer, (line) =>
+    loggedLines.push(line),
   );
+  assert.equal(loggedLines.length, 1);
+  assert.match(
+    loggedLines[0]!,
+    /^GraphQL answer has errors: Could not resolve to an issue; Resource not accessible; API rate limit exceeded; status 200/,
+  );
+});
+
+test('checkGraphqlAnswer logs an answer with an empty list of errors, which Octokit throws for', () => {
+  const loggedLines: string[] = [];
+  const answer = {
+    status: 200,
+    headers: {},
+    data: { data: { viewer: { login: 'a' } }, errors: [] },
+  };
+  checkGraphqlAnswer({ query: 'query { viewer { login } }' }, answer, (line) =>
+    loggedLines.push(line),
+  );
+  assert.equal(loggedLines.length, 1);
+  assert.match(loggedLines[0]!, /GraphQL answer has errors: no message/);
+});
+
+test('checkGraphqlAnswer treats errors: null as no errors', () => {
+  const loggedLines: string[] = [];
+  const answer = {
+    status: 200,
+    headers: {},
+    data: { data: { viewer: { login: 'a' } }, errors: null },
+  };
+  assert.equal(
+    checkGraphqlAnswer({ query: 'query { viewer { login } }' }, answer, (line) =>
+      loggedLines.push(line),
+    ),
+    answer,
+  );
+  assert.deepEqual(loggedLines, []);
+});
+
+test('a client logs the answer of a GraphQL request that GitHub answers with errors', async (t) => {
+  t.mock.method(
+    globalThis,
+    'fetch',
+    async () =>
+      new Response(
+        JSON.stringify({
+          data: null,
+          errors: [{ type: 'FORBIDDEN', message: 'Resource not accessible by integration' }],
+        }),
+        {
+          status: 200,
+          headers: { 'content-type': 'application/json', 'x-github-request-id': 'R:1' },
+        },
+      ),
+  );
+  const loggedLines: string[] = [];
+  await assert.rejects(
+    createGraphqlClient('test-token', (line) => loggedLines.push(line)).fetchViewerLogin(),
+  );
+  assert.equal(loggedLines.length, 1);
+  assert.match(
+    loggedLines[0]!,
+    /^GraphQL answer has errors: Resource not accessible by integration/,
+  );
+  assert.match(loggedLines[0]!, /request id R:1/);
+  assert.match(loggedLines[0]!, /"type":"FORBIDDEN"/);
+});
+
+test('checkGraphqlAnswer does not log NOT_FOUND for a request that accepts a partial answer', () => {
+  const loggedLines: string[] = [];
+  const answer = {
+    status: 200,
+    headers: {},
+    data: {
+      data: { repository: { issue: null } },
+      errors: [{ type: 'NOT_FOUND', message: 'Could not resolve to an issue' }],
+    },
+  };
+  assert.equal(
+    checkGraphqlAnswer(
+      { query: 'query { repository { issue } }', request: { acceptsNotFound: true } },
+      answer,
+      (line) => loggedLines.push(line),
+    ),
+    answer,
+  );
+  assert.deepEqual(loggedLines, []);
+});
+
+test('checkGraphqlAnswer logs NOT_FOUND for a request that does not accept a partial answer', () => {
+  const loggedLines: string[] = [];
+  const answer = {
+    status: 200,
+    headers: {},
+    data: {
+      data: { repository: null },
+      errors: [{ type: 'NOT_FOUND', message: 'Could not resolve to a Repository' }],
+    },
+  };
+  checkGraphqlAnswer({ query: 'query { repository { id } }' }, answer, (line) =>
+    loggedLines.push(line),
+  );
+  assert.equal(loggedLines.length, 1);
+  assert.match(loggedLines[0]!, /^GraphQL answer has errors: Could not resolve to a Repository/);
+});
+
+test('checkGraphqlAnswer logs NOT_FOUND when the partial answer has no data', () => {
+  const loggedLines: string[] = [];
+  const answer = {
+    status: 200,
+    headers: {},
+    data: {
+      data: null,
+      errors: [{ type: 'NOT_FOUND', message: 'Could not resolve to an issue' }],
+    },
+  };
+  checkGraphqlAnswer(
+    { query: 'query { repository { issue } }', request: { acceptsNotFound: true } },
+    answer,
+    (line) => loggedLines.push(line),
+  );
+  assert.equal(loggedLines.length, 1);
+  assert.match(loggedLines[0]!, /^GraphQL answer has errors: Could not resolve to an issue/);
+});
+
+test('checkGraphqlAnswer logs another error of a partial answer', () => {
+  const loggedLines: string[] = [];
+  const answer = {
+    status: 200,
+    headers: {},
+    data: {
+      data: { repository: { issue: null } },
+      errors: [
+        { type: 'NOT_FOUND', message: 'Could not resolve to an issue' },
+        { type: 'FORBIDDEN', message: 'Resource not accessible by integration' },
+      ],
+    },
+  };
+  checkGraphqlAnswer(
+    { query: 'query { repository { issue } }', request: { acceptsNotFound: true } },
+    answer,
+    (line) => loggedLines.push(line),
+  );
+  assert.equal(loggedLines.length, 1);
+  assert.match(
+    loggedLines[0]!,
+    /GraphQL answer has errors: Resource not accessible by integration/,
+  );
+});
+
+test('checkGraphqlAnswer passes an answer with data and no errors without logging', () => {
+  const loggedLines: string[] = [];
   const answer = { status: 200, headers: {}, data: { data: { viewer: { login: 'a' } } } };
-  assert.equal(requireAnswerData(answer), answer);
+  assert.equal(
+    checkGraphqlAnswer({ query: 'query { viewer { login } }' }, answer, (line) =>
+      loggedLines.push(line),
+    ),
+    answer,
+  );
+  assert.deepEqual(loggedLines, []);
 });

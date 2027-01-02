@@ -286,7 +286,8 @@ async function fetchIssues(
     >;
     let data: IssuesResponse;
     try {
-      data = await gql<IssuesResponse>(query, variables);
+      // A reference to an issue that is gone comes back as NOT_FOUND beside the other issues.
+      data = await gql<IssuesResponse>(query, { ...variables, request: { acceptsNotFound: true } });
     } catch (error) {
       // GitHub returns `NOT_FOUND` beside the issues that it does return.
       const { data: partialData, errors } = error as {
@@ -709,42 +710,80 @@ function mapCheckContext(ctx: RawCheckContext): HeadCheckRun {
   };
 }
 
-type GraphqlRequest = { query?: string; variables?: unknown };
+type GraphqlRequest = {
+  query?: string;
+  variables?: unknown;
+  request?: object;
+};
+
+// `request.acceptsNotFound` is set by a caller, and Octokit ignores it.
+function acceptsPartialAnswer(request: GraphqlRequest): boolean {
+  return (request.request as { acceptsNotFound?: unknown } | undefined)?.acceptsNotFound === true;
+}
 
 // The answer of a failed request, as far as Octokit kept it. The answer is
 // absent when the failure is not an answer of GitHub.
 type FailedAnswer = {
   status?: number;
-  headers?: Record<string, string | undefined>;
+  headers?: object;
   data?: unknown;
 };
 
-// One line per failed request, with the request and the answer that GitHub
-// gave, so that the run log shows what failed and why.
 export function describeFailure(
   request: GraphqlRequest,
   error: Error & { status?: number; response?: FailedAnswer; data?: unknown },
 ): string {
   const answer = error.response;
-  const requestId = answer?.headers?.['x-github-request-id'] ?? '-';
+  const headers = answer?.headers as Record<string, string | undefined> | undefined;
+  const requestId = headers?.['x-github-request-id'] ?? '-';
   const firstLine = request.query
     ?.split('\n')
     .find((line) => line.trim() !== '')
     ?.trim();
   const body = JSON.stringify(answer?.data ?? error.data ?? null).slice(0, 2000);
   return (
-    `GraphQL request failed: ${error.message}; status ${error.status ?? answer?.status ?? '-'}, ` +
+    `${error.message}; status ${error.status ?? answer?.status ?? '-'}, ` +
     `request id ${requestId}, query ${JSON.stringify(firstLine)}, ` +
     `variables ${JSON.stringify(request.variables)}, body ${body}`
   );
 }
 
-// GitHub can answer with neither `data` nor `errors`. Octokit then returns no
-// data, and the caller fails on a property read far from the request.
-export function requireAnswerData<T extends { status: number; headers: object; data: object }>(
+// An answer with errors is returned unchanged, because Octokit throws for it
+// after this hook and `fetchIssues` reads the partial data from that error. An
+// answer with neither data nor errors fails here, because the caller would
+// otherwise fail far from the request.
+export function checkGraphqlAnswer<T extends { status: number; headers: object; data: object }>(
+  request: GraphqlRequest,
   response: T,
+  onFailure: (line: string) => void,
 ): T {
-  if ((response.data as { data?: unknown }).data === undefined) {
+  const body = response.data as {
+    data?: unknown;
+    errors?: Array<{ type?: string; message?: string }> | null;
+  };
+  if (body.errors) {
+    // A request that accepts a partial answer does not fail for NOT_FOUND while
+    // its data is there. Any other error, and an empty list, is reported.
+    const partial = acceptsPartialAnswer(request) && body.data != null;
+    const failures = partial
+      ? body.errors.filter((error) => error.type !== 'NOT_FOUND')
+      : body.errors;
+    if (failures.length > 0 || body.errors.length === 0) {
+      const messages =
+        failures.map((error) => error.message ?? 'no message').join('; ') || 'no message';
+      onFailure(
+        describeFailure(
+          request,
+          Object.assign(new Error(`GraphQL answer has errors: ${messages}`), {
+            status: response.status,
+            response,
+          }),
+        ),
+      );
+    }
+    return response;
+  }
+  if (body.data == null) {
     throw Object.assign(new Error('the answer has neither data nor errors'), {
       status: response.status,
       response,
@@ -773,10 +812,12 @@ export function createGraphqlClient(
           retryRequest(() =>
             request(options).then((response) =>
               // A REST answer carries its body as data, so only a GraphQL answer has to name its data.
-              options.query === undefined ? response : requireAnswerData(response),
+              options.query === undefined
+                ? response
+                : checkGraphqlAnswer(options, response, onFailure),
             ),
           ).catch((error: Error) => {
-            onFailure(describeFailure(options, error));
+            onFailure(`GraphQL request failed: ${describeFailure(options, error)}`);
             throw error;
           }),
         ),
