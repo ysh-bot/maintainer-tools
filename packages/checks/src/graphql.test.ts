@@ -3,7 +3,7 @@ import test from 'node:test';
 
 import type { graphql } from '@octokit/graphql';
 
-import { type Page, readConnection } from './graphql.js';
+import { describeFailure, type Page, readConnection, requireAnswerData } from './graphql.js';
 
 // A stub of the GraphQL client that answers each request with the next older
 // page of `pages`, and records the cursor that each request sent.
@@ -77,4 +77,45 @@ test('readConnection fails when the nodes it reads are fewer than GitHub counts'
     nodes: [2, 3],
   };
   await assert.rejects(readConnection(gql, HOLDER, SPEC, newestPage), /counts 3 nodes/);
+});
+
+test('describeFailure names the request and the answer that GitHub gave', () => {
+  const error = Object.assign(new Error('HTTP 502: Bad Gateway'), {
+    status: 502,
+    response: {
+      status: 502,
+      headers: { 'x-github-request-id': 'ABCD:1234' },
+      data: { message: 'Bad Gateway' },
+    },
+  });
+  assert.equal(
+    describeFailure(
+      {
+        query: '\n  query ListPRs($owner: String!) {\n    repository { id }\n  }',
+        variables: { owner: 'jaegertracing' },
+      },
+      error,
+    ),
+    'GraphQL request failed: HTTP 502: Bad Gateway; status 502, request id ABCD:1234, ' +
+      'query "query ListPRs($owner: String!) {", variables {"owner":"jaegertracing"}, ' +
+      'body {"message":"Bad Gateway"}',
+  );
+});
+
+test('describeFailure keeps the body that an error carries without an answer', () => {
+  const error = Object.assign(new Error('Something went wrong'), { data: { errors: [{}] } });
+  assert.match(
+    describeFailure({ query: 'query { viewer { login } }' }, error),
+    /status -, request id -, .*body \{"errors":\[\{\}\]\}$/,
+  );
+});
+
+test('requireAnswerData reports an answer with neither data nor errors as a failure', () => {
+  assert.throws(
+    () => requireAnswerData({ status: 200, headers: {}, data: { message: 'rate limited' } }),
+    (error: Error & { status?: number }) =>
+      error.message === 'the answer has neither data nor errors' && error.status === 200,
+  );
+  const answer = { status: 200, headers: {}, data: { data: { viewer: { login: 'a' } } } };
+  assert.equal(requireAnswerData(answer), answer);
 });

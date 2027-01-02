@@ -709,14 +709,77 @@ function mapCheckContext(ctx: RawCheckContext): HeadCheckRun {
   };
 }
 
-export function createGraphqlClient(token: string): GraphqlClient {
+type GraphqlRequest = { query?: string; variables?: unknown };
+
+// The answer of a failed request, as far as Octokit kept it. The answer is
+// absent when the failure is not an answer of GitHub.
+type FailedAnswer = {
+  status?: number;
+  headers?: Record<string, string | undefined>;
+  data?: unknown;
+};
+
+// One line per failed request, with the request and the answer that GitHub
+// gave, so that the run log shows what failed and why.
+export function describeFailure(
+  request: GraphqlRequest,
+  error: Error & { status?: number; response?: FailedAnswer; data?: unknown },
+): string {
+  const answer = error.response;
+  const requestId = answer?.headers?.['x-github-request-id'] ?? '-';
+  const firstLine = request.query
+    ?.split('\n')
+    .find((line) => line.trim() !== '')
+    ?.trim();
+  const body = JSON.stringify(answer?.data ?? error.data ?? null).slice(0, 2000);
+  return (
+    `GraphQL request failed: ${error.message}; status ${error.status ?? answer?.status ?? '-'}, ` +
+    `request id ${requestId}, query ${JSON.stringify(firstLine)}, ` +
+    `variables ${JSON.stringify(request.variables)}, body ${body}`
+  );
+}
+
+// GitHub can answer with neither `data` nor `errors`. Octokit then returns no
+// data, and the caller fails on a property read far from the request.
+export function requireAnswerData<T extends { status: number; headers: object; data: object }>(
+  response: T,
+): T {
+  if ((response.data as { data?: unknown }).data === undefined) {
+    throw Object.assign(new Error('the answer has neither data nor errors'), {
+      status: response.status,
+      response,
+    });
+  }
+  return response;
+}
+
+function logLine(line: string): void {
+  process.stderr.write(`[${new Date().toISOString().slice(11, 19)}] ${line}\n`);
+}
+
+export function createGraphqlClient(
+  token: string,
+  onFailure: (line: string) => void = logLine,
+): GraphqlClient {
   const requestDefaults = {
     headers: { authorization: `token ${token}` },
     request: {
       hook: (
         request: Parameters<typeof withCustomRequest>[0],
         options: Parameters<typeof graphql.defaults>[0] & { url: string },
-      ) => countedRequest(() => retryRequest(() => request(options))),
+      ) =>
+        countedRequest(() =>
+          // Retries are not failures, so the request is reported once, after the last try.
+          retryRequest(() =>
+            request(options).then((response) =>
+              // A REST answer carries its body as data, so only a GraphQL answer has to name its data.
+              options.query === undefined ? response : requireAnswerData(response),
+            ),
+          ).catch((error: Error) => {
+            onFailure(describeFailure(options, error));
+            throw error;
+          }),
+        ),
     },
   };
   const gql = graphql.defaults(requestDefaults);
